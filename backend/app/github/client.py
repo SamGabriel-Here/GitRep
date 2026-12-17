@@ -40,6 +40,18 @@ class GitHubError(Exception):
         super().__init__(detail)
 
 
+class PartialRead(GitHubError):
+    """Some side files failed for a reason other than not existing.
+
+    Carries what did arrive, as (readme, root, workflows), for a caller that
+    can use an understated report as long as it says so.
+    """
+
+    def __init__(self, cause: GitHubError, partial: tuple[str | None, set[str], bool]):
+        super().__init__(cause.status_code, cause.detail)
+        self.partial = partial
+
+
 @dataclass
 class Fetched:
     repo: dict
@@ -73,18 +85,29 @@ def _headers() -> dict[str, str]:
 
 
 def _is_rate_limited(response: object) -> bool:
+    if not isinstance(response, httpx.Response) or response.status_code not in (403, 429):
+        return False
+    # A secondary limit leaves requests in the hourly budget, so the remaining
+    # count looks healthy. Retry-After or the message is what gives it away.
     return (
-        isinstance(response, httpx.Response)
-        and response.status_code in (403, 429)
-        and response.headers.get("X-RateLimit-Remaining") == "0"
+        response.status_code == 429
+        or response.headers.get("X-RateLimit-Remaining") == "0"
+        or "Retry-After" in response.headers
+        or "rate limit" in response.text.lower()
     )
 
 
 def _rate_limit_error(response: httpx.Response) -> GitHubError:
-    reset = response.headers.get("X-RateLimit-Reset")
+    retry = response.headers.get("Retry-After", "")
+    reset = response.headers.get("X-RateLimit-Reset", "")
+    seconds = None
+    if retry.isdigit():
+        seconds = int(retry)
+    elif reset.isdigit() and response.headers.get("X-RateLimit-Remaining") == "0":
+        seconds = int(reset) - time.time()
     when = ""
-    if reset and reset.isdigit():
-        minutes = max(int((int(reset) - time.time()) / 60), 1)
+    if seconds is not None:
+        minutes = max(int(seconds / 60), 1)
         when = f" Try again in about {minutes} minute{'s' if minutes != 1 else ''}."
     return GitHubError(429, f"GitHub's rate limit is used up.{when}")
 
@@ -161,10 +184,11 @@ def _repo_info(data: dict, root: set[str], workflows: bool) -> dict:
 
 
 async def _fetch_side_files(client: httpx.AsyncClient, owner: str, repo: str):
-    """README, root tree and workflows, best-effort and concurrent.
+    """README, root tree and workflows, concurrently.
 
-    The repo already exists by the time this runs, so a missing README or an
-    unreadable tree should degrade the report rather than fail the request.
+    The repo already exists by the time this runs, so a 404 means the file is
+    not there, which is a finding. Any other failure means we do not know, and
+    all three feed the score, so it raises PartialRead instead of guessing.
     """
     readme_res, root_res, workflow_res = await asyncio.gather(
         _get(client, f"/repos/{owner}/{repo}/readme"),
@@ -187,6 +211,15 @@ async def _fetch_side_files(client: httpx.AsyncClient, owner: str, repo: str):
     ok = isinstance(root_res, httpx.Response) and root_res.status_code == 200
     root = _names(root_res.json()) if ok else set()
     workflows = isinstance(workflow_res, httpx.Response) and workflow_res.status_code == 200
+
+    for response in (readme_res, root_res, workflow_res):
+        try:
+            if isinstance(response, BaseException):
+                raise response
+            if response.status_code != 404:
+                _raise_for(response, owner, repo)
+        except GitHubError as exc:
+            raise PartialRead(exc, (readme, root, workflows)) from exc
     return readme, root, workflows
 
 
@@ -264,13 +297,11 @@ async def fetch_profile(login: str, limit: int = PROFILE_REPO_LIMIT) -> FetchedP
             try:
                 async with gate:
                     readme, root, workflows = await _fetch_side_files(client, owner_login, name)
-            except GitHubError as exc:
-                if exc.status_code == 429:
-                    raise
+            except PartialRead as exc:
                 # One unreadable repo should not lose the other nineteen, but
                 # its score is now a guess, so it gets counted and reported.
                 degraded.append(data["full_name"])
-                readme, root, workflows = None, set(), False
+                readme, root, workflows = exc.partial
             return Fetched(_repo_info(data, root, workflows), readme, None)
 
         results = await asyncio.gather(*(one(r) for r in chosen), return_exceptions=True)
